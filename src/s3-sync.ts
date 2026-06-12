@@ -31,7 +31,7 @@ async function* getFiles(dir: string): AsyncGenerator<string> {
   for (const entry of entries) {
     if (entry.isDirectory()) continue;
     if (entry.name.startsWith(".")) continue;
-    yield join(entry.path, entry.name);
+    yield join(entry.parentPath ?? entry.path, entry.name);
   }
 }
 
