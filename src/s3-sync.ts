@@ -18,6 +18,9 @@ import {
   CreateInvalidationCommand,
 } from "@aws-sdk/client-cloudfront";
 
+// The AWS SDK opens at most 50 connections per client by default.
+const DEFAULT_PARALLEL_UPLOADS = 50;
+
 const calculateMD5 = (filePath: string): Promise<string> =>
   new Promise((resolve, reject) => {
     const hash = createHash("md5");
@@ -93,7 +96,7 @@ const upload = async (opts: {
   const {client, config, localFiles, remoteFiles} = opts;
 
   const uploadLimiter = new Bottleneck({
-    maxConcurrent: config.parallelUploads ?? 10,
+    maxConcurrent: config.parallelUploads ?? DEFAULT_PARALLEL_UPLOADS,
   });
 
   const runPut = ({key, command}: Put) =>
@@ -226,7 +229,7 @@ const deleteFiles = async (
   keys: string[]
 ) => {
   const deleteLimiter = new Bottleneck({
-    maxConcurrent: config.parallelUploads ?? 10,
+    maxConcurrent: config.parallelUploads ?? DEFAULT_PARALLEL_UPLOADS,
   });
   await Promise.all(
     keys.map((key) =>
@@ -301,6 +304,7 @@ type SyncConfig = {
   putObjectConfig?: (path: string) => PutObjectCommandInput;
   cloudfrontClientConfig?: CloudFrontClientConfig;
   cloudfrontDistributionId: string;
+  /** Also limits the parallel deletes. Defaults to 50. */
   parallelUploads?: number;
   customPuts?: {command: PutObjectCommand; md5?: string}[];
 };
