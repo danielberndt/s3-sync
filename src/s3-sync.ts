@@ -5,6 +5,7 @@ import Bottleneck from "bottleneck";
 import mime from "mime-types";
 import {
   S3Client,
+  GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   DeleteObjectCommand,
@@ -46,11 +47,9 @@ const getLocalFiles = async (config: SyncConfig) => {
   return map;
 };
 
-type RemoteFileInfo = {
-  key: string;
-  md5: string | null;
-  lastModified: Date | null;
-};
+type RemoteFileInfo = {key: string; md5: string | null};
+
+type Put = {key: string; command: PutObjectCommand};
 
 const safeParseJson = <T>(str: string): T | null => {
   try {
@@ -77,7 +76,6 @@ const getRemoteFiles = async (client: S3Client, config: SyncConfig) => {
       map.set(key, {
         key,
         md5: obj.ETag ? safeParseJson(obj.ETag) : null,
-        lastModified: obj.LastModified ?? null,
       });
     }
     isTruncated = IsTruncated!;
@@ -98,7 +96,7 @@ const upload = async (opts: {
     maxConcurrent: config.parallelUploads ?? 10,
   });
 
-  const addPut = (key: string, command: PutObjectCommand) =>
+  const runPut = ({key, command}: Put) =>
     uploadLimiter.schedule(async () => {
       const startFile = performance.now();
       console.log("🔄", key);
@@ -110,6 +108,8 @@ const upload = async (opts: {
       );
     });
 
+  const immutablePuts: Put[] = [];
+  const entryPuts: Put[] = [];
   let needsInvalidation = false;
 
   for (const [key, local] of localFiles) {
@@ -141,7 +141,8 @@ const upload = async (opts: {
       ContentType: mime.lookup(local.localPath) || "application/octet-stream",
       ...config.putObjectConfig?.(local.localPath),
     });
-    void addPut(local.key, command);
+    const isImmutable = command.input.CacheControl?.includes("immutable");
+    (isImmutable ? immutablePuts : entryPuts).push({key, command});
   }
   const {customPuts} = config;
   if (customPuts) {
@@ -156,11 +157,14 @@ const upload = async (opts: {
           needsInvalidation = true;
         }
       }
-      void addPut(key, command);
+      entryPuts.push({key, command});
     }
   }
 
-  await uploadLimiter.stop({dropWaitingJobs: false});
+  // Entry files (html, service worker) reference the immutable ones, so they
+  // must not go live before all of those exist.
+  await Promise.all(immutablePuts.map(runPut));
+  await Promise.all(entryPuts.map(runPut));
   return {needsInvalidation};
 };
 
@@ -184,44 +188,114 @@ const performInvalidation = async (config: SyncConfig) => {
   console.log("✅", "invalidation done");
 };
 
+const DEFAULT_UNUSED_ASSET_STATE_KEY = "__unused-assets.json";
+
+/** Maps the key of each unused file to the ISO date of the first deploy without it. */
+type UnusedAssets = Record<string, string>;
+
+const loadUnusedAssets = async (
+  client: S3Client,
+  config: SyncConfig,
+  stateKey: string
+): Promise<UnusedAssets> => {
+  const res = await client.send(
+    new GetObjectCommand({Bucket: config.bucket, Key: stateKey})
+  );
+  return JSON.parse(await res.Body!.transformToString());
+};
+
+const saveUnusedAssets = (
+  client: S3Client,
+  config: SyncConfig,
+  stateKey: string,
+  unusedAssets: UnusedAssets
+) =>
+  client.send(
+    new PutObjectCommand({
+      Bucket: config.bucket,
+      Key: stateKey,
+      Body: JSON.stringify(unusedAssets, null, 2),
+      CacheControl: "no-store",
+      ContentType: "application/json",
+    })
+  );
+
+const deleteFiles = async (
+  client: S3Client,
+  config: SyncConfig,
+  keys: string[]
+) => {
+  const deleteLimiter = new Bottleneck({
+    maxConcurrent: config.parallelUploads ?? 10,
+  });
+  await Promise.all(
+    keys.map((key) =>
+      deleteLimiter.schedule(async () => {
+        await client.send(
+          new DeleteObjectCommand({Bucket: config.bucket, Key: key})
+        );
+        console.log("❌", key);
+      })
+    )
+  );
+};
+
+/** Expects `remoteFiles` to hold only the files that are not part of this deploy. */
 const deleteOldFiles = async (opts: {
   config: SyncConfig;
   remoteFiles: Map<string, RemoteFileInfo>;
   client: S3Client;
 }) => {
   const {config, remoteFiles, client} = opts;
-
-  if (remoteFiles.size > 0) {
-    const deleteLimiter = new Bottleneck({
-      maxConcurrent: config.parallelUploads ?? 10,
-    });
-    for (const [key, info] of remoteFiles) {
-      const tooOld = () => {
-        if (!info.lastModified) return true;
-        const ageInDays =
-          (Date.now() - info.lastModified.getTime()) / 1000 / 60 / 60 / 24;
-        return ageInDays > config.deleteAfterMaxAgeInDays;
-      };
-      if (tooOld()) {
-        void deleteLimiter.schedule(async () => {
-          await client.send(
-            new DeleteObjectCommand({
-              Bucket: process.env.S3_BUCKET,
-              Key: key,
-            })
-          );
-          console.log("❌", key);
-        });
-      }
-    }
-    await deleteLimiter.stop({dropWaitingJobs: false});
+  const maxAgeInDays = config.deleteAfterMaxAgeInDays;
+  if (maxAgeInDays <= 0) {
+    await deleteFiles(client, config, [...remoteFiles.keys()]);
+    return;
   }
+
+  const stateKey = config.unusedAssetStateKey ?? DEFAULT_UNUSED_ASSET_STATE_KEY;
+  const hasStateFile = remoteFiles.delete(stateKey);
+  let previous: UnusedAssets = {};
+  if (hasStateFile) {
+    try {
+      previous = await loadUnusedAssets(client, config, stateKey);
+    } catch (e) {
+      // Continuing with an empty list would restart the clock of every file.
+      console.warn(`⚠️ can't read ${stateKey}, skipping cleanup`, e);
+      return;
+    }
+  }
+
+  const now = Date.now();
+  const unusedAssets: UnusedAssets = {};
+  const expiredKeys: string[] = [];
+  for (const key of remoteFiles.keys()) {
+    const unusedSince = previous[key] ?? new Date(now).toISOString();
+    const ageInDays = (now - Date.parse(unusedSince)) / 1000 / 60 / 60 / 24;
+    if (ageInDays > maxAgeInDays) {
+      expiredKeys.push(key);
+    } else {
+      unusedAssets[key] = unusedSince;
+    }
+  }
+
+  await saveUnusedAssets(client, config, stateKey, unusedAssets);
+  await deleteFiles(client, config, expiredKeys);
 };
 
 type SyncConfig = {
   path: string;
   bucket: string;
+  /**
+   * Days to keep a file after the first deploy that no longer contains it.
+   * `0` deletes it right away.
+   */
   deleteAfterMaxAgeInDays: number;
+  /**
+   * Key of the JSON file in the bucket that lists the unused files. Defaults to
+   * `__unused-assets.json`. Not used if `deleteAfterMaxAgeInDays` is `0`.
+   */
+  unusedAssetStateKey?: string;
   region: string;
   s3ClientConfig?: S3ClientConfig;
   putObjectConfig?: (path: string) => PutObjectCommandInput;
